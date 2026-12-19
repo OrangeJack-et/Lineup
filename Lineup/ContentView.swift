@@ -60,7 +60,7 @@ struct ContentView: View {
             }
             .onMapCameraChange(frequency: .onEnd) { context in
                 // Keep the walker's own zoom level, but ignore the map's automatic first framing.
-                if centredOnce { zoomDistance = context.camera.distance }
+                if centredOnce { zoomDistance = min(context.camera.distance, 20_000) }
             }
             .simultaneousGesture(DragGesture(minimumDistance: 10).onChanged { _ in following = false })
             .overlay(alignment: .bottomTrailing) {
