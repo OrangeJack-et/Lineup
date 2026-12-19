@@ -17,6 +17,8 @@ struct ContentView: View {
     @EnvironmentObject var store: LineupStore
     @Environment(\.scenePhase) private var phase
     @State private var camera: MapCameraPosition = .userLocation(fallback: .automatic)
+    @State private var following = true
+    @State private var zoomDistance: Double = 1500
     @State private var tapTarget: TapTarget?
     @State private var showLine = false
     @State private var showSettings = false
@@ -52,9 +54,30 @@ struct ContentView: View {
             }
             .mapStyle(store.hybridMap ? .hybrid(elevation: .flat) : .standard(elevation: .flat))
             .mapControls {
-                MapUserLocationButton()
                 MapCompass()
                 MapScaleView()
+            }
+            .onMapCameraChange(frequency: .onEnd) { context in
+                zoomDistance = context.camera.distance
+            }
+            .simultaneousGesture(DragGesture(minimumDistance: 10).onChanged { _ in following = false })
+            .overlay(alignment: .bottomTrailing) {
+                if !following {
+                    Button {
+                        following = true
+                        recenter()
+                    } label: {
+                        Label("Follow me", systemImage: "location.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(.regularMaterial, in: Capsule())
+                    }
+                    .padding(12)
+                }
+            }
+            .onChange(of: store.location) { _, _ in
+                if following { recenter() }
             }
             .onTapGesture { point in
                 guard let target = tapTarget, let c = proxy.convert(point, from: .local) else { return }
@@ -104,6 +127,13 @@ struct ContentView: View {
         .onAppear { store.begin() }
         .onChange(of: phase) { _, newPhase in
             store.scene(active: newPhase == .active)
+        }
+    }
+
+    private func recenter() {
+        guard let c = store.location?.coordinate else { return }
+        withAnimation(.easeInOut(duration: 0.6)) {
+            camera = .camera(MapCamera(centerCoordinate: c, distance: zoomDistance, heading: 0, pitch: 0))
         }
     }
 
