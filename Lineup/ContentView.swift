@@ -19,6 +19,7 @@ struct ContentView: View {
     @State private var camera: MapCameraPosition = .userLocation(fallback: .automatic)
     @State private var following = true
     @State private var zoomDistance: Double = 1500
+    @State private var centredOnce = false
     @State private var tapTarget: TapTarget?
     @State private var showLine = false
     @State private var showSettings = false
@@ -58,7 +59,8 @@ struct ContentView: View {
                 MapScaleView()
             }
             .onMapCameraChange(frequency: .onEnd) { context in
-                zoomDistance = context.camera.distance
+                // Keep the walker's own zoom level, but ignore the map's automatic first framing.
+                if centredOnce { zoomDistance = context.camera.distance }
             }
             .simultaneousGesture(DragGesture(minimumDistance: 10).onChanged { _ in following = false })
             .overlay(alignment: .bottomTrailing) {
@@ -132,9 +134,11 @@ struct ContentView: View {
 
     private func recenter() {
         guard let c = store.location?.coordinate else { return }
+        let distance = centredOnce ? zoomDistance : 1500
         withAnimation(.easeInOut(duration: 0.6)) {
-            camera = .camera(MapCamera(centerCoordinate: c, distance: zoomDistance, heading: 0, pitch: 0))
+            camera = .camera(MapCamera(centerCoordinate: c, distance: distance, heading: 0, pitch: 0))
         }
+        centredOnce = true
     }
 
     private var controls: some View {
