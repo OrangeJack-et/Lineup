@@ -21,6 +21,7 @@ struct ContentView: View {
     @State private var showLine = false
     @State private var showSettings = false
     @State private var export: ExportItem?
+    @State private var confirmStop = false
 
     var body: some View {
         MapReader { proxy in
@@ -95,6 +96,11 @@ struct ContentView: View {
         .sheet(item: $export) { item in
             ActivityView(items: [item.url])
         }
+        .confirmationDialog("Stop recording?", isPresented: $confirmStop, titleVisibility: .visible) {
+            Button("Stop", role: .destructive) { store.stop() }
+        } message: {
+            Text("Your track is kept. Tap Resume to carry on later, for example after camping.")
+        }
         .onAppear { store.begin() }
         .onChange(of: phase) { _, newPhase in
             store.scene(active: newPhase == .active)
@@ -103,10 +109,13 @@ struct ContentView: View {
 
     private var controls: some View {
         HStack(spacing: 8) {
-            BarButton(title: "Line", icon: "line.diagonal") { showLine = true }
+            BarButton(title: "Line", icon: "line.diagonal") {
+                store.prefillDraft()
+                showLine = true
+            }
             if store.session.line != nil {
                 if store.session.running {
-                    BarButton(title: "Stop", icon: "stop.fill", tint: .red) { store.stop() }
+                    BarButton(title: "Stop", icon: "stop.fill", tint: .red) { confirmStop = true }
                 } else {
                     BarButton(title: store.session.points.isEmpty ? "Start" : "Resume", icon: "play.fill", tint: .green) { store.start() }
                 }
@@ -163,6 +172,11 @@ struct HUDView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if let warning = warningText {
+                Label(warning, systemImage: "exclamationmark.triangle.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.red)
+            }
             if store.session.line == nil {
                 Text("Set a line to begin").font(.headline)
                 Text("Tap Line, then choose a start and a bearing or end point.")
@@ -205,6 +219,19 @@ struct HUDView: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
     }
 
+    private var warningText: String? {
+        if store.auth == .denied || store.auth == .restricted {
+            return "Location is off for Lineup. Turn it on in Settings."
+        }
+        if store.reducedAccuracy {
+            return "Precise Location is off. Turn it on in Settings → Lineup → Location."
+        }
+        if store.session.running && store.auth != .authorizedAlways {
+            return "Set location to Always so tracking survives if iOS closes the app."
+        }
+        return nil
+    }
+
     private func statusLine(_ loc: CLLocation) -> String {
         var s = "GPS ±\(Int(loc.horizontalAccuracy.rounded())) m"
         if store.session.running {
@@ -237,6 +264,10 @@ struct LineSetupView: View {
     @EnvironmentObject var store: LineupStore
     @Binding var tapTarget: TapTarget?
     @Binding var isPresented: Bool
+    @State private var bearingText = ""
+    @State private var lengthText = ""
+    @State private var confirmReplace = false
+    @FocusState private var typing: Bool
 
     private let compass: [String: Double] = ["N": 0, "E": 90, "S": 180, "W": 270]
 
@@ -280,31 +311,38 @@ struct LineSetupView: View {
                         HStack {
                             Text("Bearing")
                             Spacer()
-                            TextField("270", value: $store.draft.bearing, format: .number)
+                            TextField("270", text: $bearingText)
                                 .keyboardType(.decimalPad)
                                 .multilineTextAlignment(.trailing)
                                 .frame(width: 90)
+                                .focused($typing)
                             Text("°")
                         }
                         HStack {
                             ForEach(["N", "E", "S", "W"], id: \.self) { name in
-                                Button(name) { store.draft.bearing = compass[name] ?? 0 }
+                                Button(name) { bearingText = format(compass[name] ?? 0) }
                                     .buttonStyle(.bordered)
                                     .frame(maxWidth: .infinity)
                             }
                         }
                         Button("Use the direction I'm facing") {
-                            if let h = store.heading { store.draft.bearing = h.rounded() }
+                            if let h = store.heading { bearingText = format(h.rounded()) }
                         }
                         .disabled(store.heading == nil)
                         HStack {
                             Text("Length")
                             Spacer()
-                            TextField("30", value: $store.draft.lengthKm, format: .number)
+                            TextField("30", text: $lengthText)
                                 .keyboardType(.decimalPad)
                                 .multilineTextAlignment(.trailing)
                                 .frame(width: 90)
+                                .focused($typing)
                             Text("km")
+                        }
+                        if parsed(bearingText) == nil || parsed(lengthText) == nil {
+                            Text("Enter a bearing (0–360) and a length in km.")
+                                .font(.footnote)
+                                .foregroundStyle(.red)
                         }
                     }
                 }
@@ -316,6 +354,7 @@ struct LineSetupView: View {
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Your line")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -324,20 +363,63 @@ struct LineSetupView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        store.applyDraft()
-                        isPresented = false
+                        typing = false
+                        if store.session.points.isEmpty {
+                            save()
+                        } else {
+                            confirmReplace = true
+                        }
                     }
                     .disabled(!canSave)
                 }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") { typing = false }
+                }
             }
-            .onAppear { store.prefillDraft() }
+            .confirmationDialog("Replace the line and clear your track?", isPresented: $confirmReplace, titleVisibility: .visible) {
+                Button("Replace and clear track", role: .destructive) { save() }
+            }
+            .onAppear {
+                bearingText = format(store.draft.bearing)
+                lengthText = format(store.draft.lengthKm)
+            }
+            .onChange(of: bearingText) { _, t in
+                if let v = parsed(t) { store.draft.bearing = v }
+            }
+            .onChange(of: lengthText) { _, t in
+                if let v = parsed(t) { store.draft.lengthKm = v }
+            }
         }
+    }
+
+    private func save() {
+        if !store.draft.useEnd {
+            guard let b = parsed(bearingText), let l = parsed(lengthText) else { return }
+            store.draft.bearing = b
+            store.draft.lengthKm = l
+        }
+        store.applyDraft()
+        isPresented = false
+    }
+
+    private func parsed(_ text: String) -> Double? {
+        guard let v = Double(text.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")),
+              v.isFinite, v >= 0 else { return nil }
+        return v
+    }
+
+    private func format(_ v: Double) -> String {
+        guard v.isFinite, abs(v) < 1e7 else { return "" }
+        if v == v.rounded() { return String(Int(v)) }
+        return String(v)
     }
 
     private var canSave: Bool {
         guard store.draft.start != nil else { return false }
         if store.draft.useEnd { return store.draft.end != nil }
-        return store.draft.lengthKm > 0
+        guard let b = parsed(bearingText), let l = parsed(lengthText) else { return false }
+        return b <= 360 && l > 0
     }
 
     @ViewBuilder

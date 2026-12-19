@@ -36,6 +36,7 @@ final class LineupStore: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var location: CLLocation?
     @Published var heading: Double?
     @Published var auth: CLAuthorizationStatus = .notDetermined
+    @Published var reducedAccuracy = false
     @Published var draft = Draft()
     @Published private(set) var lineSamples: [CLLocationCoordinate2D] = []
     @Published private(set) var band25: [CLLocationCoordinate2D] = []
@@ -44,12 +45,14 @@ final class LineupStore: NSObject, ObservableObject, CLLocationManagerDelegate {
 
     @Published var alertThreshold: Double { didSet { defaults.set(alertThreshold, forKey: "alert") } }
     @Published var batterySaver: Bool { didSet { defaults.set(batterySaver, forKey: "saver"); applyAccuracy() } }
-    @Published var keepAwake: Bool { didSet { defaults.set(keepAwake, forKey: "awake"); applyIdle() } }
+    @Published var keepAwake: Bool { didSet { defaults.set(keepAwake, forKey: "awake2"); applyIdle() } }
     @Published var maxAccuracy: Double { didSet { defaults.set(maxAccuracy, forKey: "maxacc") } }
     @Published var hybridMap: Bool { didSet { defaults.set(hybridMap, forKey: "hybrid") } }
 
     private let defaults = UserDefaults.standard
     private let manager = CLLocationManager()
+    private let saveQueue = DispatchQueue(label: "lineup.save")
+    private var backgroundSession: CLBackgroundActivitySession?
     private var outside = false
     private var lastAlert = Date.distantPast
     private var unsaved = 0
@@ -58,7 +61,8 @@ final class LineupStore: NSObject, ObservableObject, CLLocationManagerDelegate {
         let d = UserDefaults.standard
         alertThreshold = d.object(forKey: "alert") as? Double ?? 20
         batterySaver = d.object(forKey: "saver") as? Bool ?? false
-        keepAwake = d.object(forKey: "awake") as? Bool ?? true
+        // Off by default: tracking works with the screen locked, and a lit screen all day drains the battery.
+        keepAwake = d.object(forKey: "awake2") as? Bool ?? false
         maxAccuracy = d.object(forKey: "maxacc") as? Double ?? 30
         hybridMap = d.object(forKey: "hybrid") as? Bool ?? false
         super.init()
@@ -68,7 +72,20 @@ final class LineupStore: NSObject, ObservableObject, CLLocationManagerDelegate {
         manager.headingFilter = 3
         applyAccuracy()
         auth = manager.authorizationStatus
+        reducedAccuracy = manager.accuracyAuthorization == .reducedAccuracy
         load()
+
+        if ProcessInfo.processInfo.arguments.contains("-demoLine") {
+            // Used only by the automated simulator test.
+            session = Session(line: LineDef(start: Coord(lat: 53.7611, lon: -0.3650), bearing: 295, length: 52_000))
+            displayTrack = []
+            rebuildGeometry()
+            save()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.start() }
+        } else if session.running {
+            // The app was closed or killed by iOS mid-walk: carry on recording.
+            resumeTracking()
+        }
     }
 
     // MARK: - Permissions and updates
@@ -79,6 +96,7 @@ final class LineupStore: NSObject, ObservableObject, CLLocationManagerDelegate {
             manager.requestWhenInUseAuthorization()
         }
         startUpdates()
+        applyIdle()
     }
 
     private func startUpdates() {
@@ -95,11 +113,13 @@ final class LineupStore: NSObject, ObservableObject, CLLocationManagerDelegate {
     func scene(active: Bool) {
         if active {
             startUpdates()
-        } else if !session.running {
-            manager.stopUpdatingLocation()
-            manager.stopUpdatingHeading()
+            applyIdle()
         } else {
             manager.stopUpdatingHeading()
+            if !session.running {
+                manager.stopUpdatingLocation()
+            }
+            save()
         }
     }
 
@@ -133,17 +153,19 @@ final class LineupStore: NSObject, ObservableObject, CLLocationManagerDelegate {
             guard len > 10 else { return }
             setLine(LineDef(start: s, bearing: Geo.bearing(s.cl, e.cl), length: len))
         } else {
-            let km = max(0.1, draft.lengthKm)
+            guard draft.bearing.isFinite, draft.lengthKm.isFinite else { return }
+            let km = min(5000, max(0.1, draft.lengthKm))
             setLine(LineDef(start: s, bearing: Geo.normalise(draft.bearing), length: km * 1000))
         }
     }
 
+    /// Fill the setup form from the current line, or from the current location when there is no line.
     func prefillDraft() {
         if let l = session.line {
             draft.start = l.start
             draft.bearing = (l.bearing * 10).rounded() / 10
             draft.lengthKm = (l.length / 100).rounded() / 10
-            if draft.useEnd { draft.end = l.end }
+            draft.end = l.end
         } else if draft.start == nil, let c = location?.coordinate {
             draft.start = Coord(c)
         }
@@ -189,18 +211,32 @@ final class LineupStore: NSObject, ObservableObject, CLLocationManagerDelegate {
         guard session.line != nil else { return }
         if auth != .authorizedAlways { manager.requestAlwaysAuthorization() }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
-        manager.allowsBackgroundLocationUpdates = true
-        manager.showsBackgroundLocationIndicator = true
         session.running = true
         outside = false
-        startUpdates()
-        applyIdle()
+        resumeTracking()
         save()
+    }
+
+    private func resumeTracking() {
+        manager.allowsBackgroundLocationUpdates = true
+        manager.showsBackgroundLocationIndicator = true
+        if backgroundSession == nil {
+            backgroundSession = CLBackgroundActivitySession()
+        }
+        // Lets iOS relaunch the app and carry on if it gets killed in the background (needs "Always").
+        if CLLocationManager.significantLocationChangeMonitoringAvailable() {
+            manager.startMonitoringSignificantLocationChanges()
+        }
+        manager.startUpdatingLocation()
+        applyIdle()
     }
 
     func stop() {
         session.running = false
         manager.allowsBackgroundLocationUpdates = false
+        manager.stopMonitoringSignificantLocationChanges()
+        backgroundSession?.invalidate()
+        backgroundSession = nil
         applyIdle()
         save()
     }
@@ -217,8 +253,9 @@ final class LineupStore: NSObject, ObservableObject, CLLocationManagerDelegate {
 
     func locationManagerDidChangeAuthorization(_ m: CLLocationManager) {
         auth = m.authorizationStatus
+        reducedAccuracy = m.accuracyAuthorization == .reducedAccuracy
         if auth == .authorizedWhenInUse || auth == .authorizedAlways {
-            startUpdates()
+            m.startUpdatingLocation()
         }
     }
 
@@ -234,6 +271,7 @@ final class LineupStore: NSObject, ObservableObject, CLLocationManagerDelegate {
             }
 
             let r = l.position(loc.coordinate)
+            guard r.xt.isFinite, r.along.isFinite else { continue }
             let good = loc.horizontalAccuracy <= maxAccuracy
             session.points.append(TrackPoint(lat: loc.coordinate.latitude,
                                              lon: loc.coordinate.longitude,
@@ -250,7 +288,7 @@ final class LineupStore: NSObject, ObservableObject, CLLocationManagerDelegate {
             }
 
             if let lastShown = displayTrack.last {
-                if Geo.distance(lastShown, loc.coordinate) > 8 { displayTrack.append(loc.coordinate) }
+                if Geo.distance(lastShown, loc.coordinate) > 12 { displayTrack.append(loc.coordinate) }
             } else {
                 displayTrack.append(loc.coordinate)
             }
@@ -271,12 +309,11 @@ final class LineupStore: NSObject, ObservableObject, CLLocationManagerDelegate {
     private func checkAlert(_ xt: Double) {
         let a = abs(xt)
         if a > alertThreshold {
-            let gap: TimeInterval = outside ? 60 : 15
-            if !outside || Date().timeIntervalSince(lastAlert) > gap {
-                if Date().timeIntervalSince(lastAlert) > 15 {
-                    lastAlert = Date()
-                    fireAlert(xt)
-                }
+            let since = Date().timeIntervalSince(lastAlert)
+            // First alert when you cross the threshold, then a reminder every minute while you stay out.
+            if (!outside && since > 15) || (outside && since > 60) {
+                lastAlert = Date()
+                fireAlert(xt)
             }
             outside = true
         } else if outside && a < alertThreshold * 0.8 {
@@ -305,26 +342,29 @@ final class LineupStore: NSObject, ObservableObject, CLLocationManagerDelegate {
 
     // MARK: - Persistence
 
-    private var fileURL: URL {
+    private static var fileURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("session.json")
     }
 
     func save() {
         unsaved = 0
-        if let data = try? JSONEncoder().encode(session) {
-            try? data.write(to: fileURL, options: .atomic)
+        let snapshot = session
+        let url = Self.fileURL
+        saveQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: url, options: .atomic)
+            }
         }
     }
 
     private func load() {
-        guard let data = try? Data(contentsOf: fileURL),
+        guard let data = try? Data(contentsOf: Self.fileURL),
               let s = try? JSONDecoder().decode(Session.self, from: data) else { return }
         session = s
-        session.running = false
         var shown: [CLLocationCoordinate2D] = []
         for p in s.points {
             let c = CLLocationCoordinate2D(latitude: p.lat, longitude: p.lon)
-            if let last = shown.last, Geo.distance(last, c) <= 8 { continue }
+            if let last = shown.last, Geo.distance(last, c) <= 12 { continue }
             shown.append(c)
         }
         displayTrack = shown
